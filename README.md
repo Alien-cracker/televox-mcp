@@ -89,7 +89,7 @@ From a real 5-turn Telegram P2P call test against the migrated architecture (wit
 > **Right now:** install from source:
 
 ```bash
-git clone https://github.com/SJ-cracker/televox-mcp.git
+git clone https://github.com/Alien-cracker/televox-mcp.git
 cd televox-mcp
 python -m venv .venv
 

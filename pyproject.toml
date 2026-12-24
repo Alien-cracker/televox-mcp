@@ -49,9 +49,9 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/SJ-cracker/televox-mcp"
-Repository = "https://github.com/SJ-cracker/televox-mcp"
-Issues = "https://github.com/SJ-cracker/televox-mcp/issues"
+Homepage = "https://github.com/Alien-cracker/televox-mcp"
+Repository = "https://github.com/Alien-cracker/televox-mcp"
+Issues = "https://github.com/Alien-cracker/televox-mcp/issues"
 
 [project.scripts]
 televox-mcp = "televox_mcp.cli:main"

@@ -1,0 +1,43 @@
+# Secrets & Telegram sessions (NEVER commit!)
+.env
+.env.*
+!.env.example
+*.session
+*.session-journal
+.televox-mcp/
+.telegram-call-mcp/
+
+# Python virtual environments & caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# Build & distribution artifacts
+build/
+dist/
+
+# Generated audio & downloaded models
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.webm
+*.pt
+*.pth
+*.onnx
+models/
+.cache/
+
+# Logs & OS junk
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

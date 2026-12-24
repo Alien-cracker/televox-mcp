@@ -49,6 +49,8 @@ class SpeechTurnDetector:
         self._consecutive_speech = 0
         self._consecutive_silence = 0
         self._speech_frames = 0
+        self._peak_rms = 0.0
+        self.last_discard_reason: str = ""
 
     def reset(self) -> None:
         """Clear buffered audio and state (used after playback to discard echo)."""
@@ -58,6 +60,7 @@ class SpeechTurnDetector:
         self._consecutive_speech = 0
         self._consecutive_silence = 0
         self._speech_frames = 0
+        self._peak_rms = 0.0
 
     def feed(self, frame_bytes: bytes) -> tuple[bool, bytes | None]:
         """Feed one incoming PCM frame.
@@ -69,6 +72,8 @@ class SpeechTurnDetector:
             return False, None
         frame = frame_bytes[:usable_len]
         rms = compute_rms_s16le(frame)
+        if rms > self._peak_rms:
+            self._peak_rms = rms
         is_speech = rms >= self._rms_threshold
 
         if not self._in_speech:
@@ -115,11 +120,17 @@ class SpeechTurnDetector:
         data = bytes(self._active)
         speech_frames = self._speech_frames
         silence_frames = self._consecutive_silence
+        peak_rms = self._peak_rms
 
         self.reset()
 
         if speech_frames < self._min_speech_frames:
+            self.last_discard_reason = (
+                f"too_short speech_ms={speech_frames * FRAME_DURATION_MS} "
+                f"min_ms={self._min_speech_frames * FRAME_DURATION_MS} peak_rms={peak_rms:.1f}"
+            )
             return None
+        self.last_discard_reason = ""
 
         if trim_silence and silence_frames > self._silence_tail_keep_frames:
             trim_bytes = (

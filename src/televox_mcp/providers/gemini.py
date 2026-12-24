@@ -40,6 +40,20 @@ class GeminiClient:
         self.max_output_tokens = max_output_tokens
         self.temperature = temperature
         self._http_client = http_client
+        self._managed_client: httpx.AsyncClient | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._http_client is not None:
+            return self._http_client
+        if self._managed_client is None or self._managed_client.is_closed:
+            self._managed_client = httpx.AsyncClient(timeout=self.timeout)
+        return self._managed_client
+
+    async def aclose(self) -> None:
+        """Close the managed keep-alive HTTP client if one was created."""
+        if self._managed_client is not None and not self._managed_client.is_closed:
+            await self._managed_client.aclose()
+        self._managed_client = None
 
     @property
     def configured(self) -> bool:
@@ -92,51 +106,45 @@ class GeminiClient:
             },
         }
         headers = {"x-goog-api-key": self.api_key}
-
-        owns_client = self._http_client is None
-        client = self._http_client or httpx.AsyncClient(timeout=self.timeout)
-        try:
-            for model_name in self.models:
-                url = f"{GEMINI_API_BASE}/{model_name}:generateContent"
-                try:
-                    resp = await client.post(url, json=payload, headers=headers)
-                    if resp.status_code != 200:
-                        logger.warning(
-                            "Gemini model %s returned HTTP %d",
-                            model_name,
-                            resp.status_code,
-                        )
-                        continue
-                    data = resp.json()
-                    candidates = data.get("candidates", [])
-                    if not candidates:
-                        logger.warning("Gemini model %s returned no candidates", model_name)
-                        continue
-                    parts = candidates[0].get("content", {}).get("parts", [])
-                    raw_text = " ".join(
-                        str(p.get("text", "")).strip() for p in parts if p.get("text")
-                    ).strip()
-                    clean_text = sanitize_text(raw_text)
-                    if not clean_text:
-                        logger.warning("Gemini model %s returned empty text", model_name)
-                        continue
-
-                    history.append({"role": "user", "parts": [{"text": user_text}]})
-                    history.append({"role": "model", "parts": [{"text": clean_text}]})
-                    if len(history) > MAX_HISTORY_MESSAGES:
-                        del history[:-MAX_HISTORY_MESSAGES]
-
-                    logger.info("GEMINI RESPONSE (%s): %s", model_name, clean_text)
-                    return clean_text
-                except httpx.TimeoutException:
-                    logger.warning("Gemini request timed out for model %s", model_name)
-                except Exception as exc:
+        client = self._get_client()
+        for model_name in self.models:
+            url = f"{GEMINI_API_BASE}/{model_name}:generateContent"
+            try:
+                resp = await client.post(url, json=payload, headers=headers)
+                if resp.status_code != 200:
                     logger.warning(
-                        "Gemini request failed for model %s: %s",
+                        "Gemini model %s returned HTTP %d",
                         model_name,
-                        type(exc).__name__,
+                        resp.status_code,
                     )
-            return None
-        finally:
-            if owns_client:
-                await client.aclose()
+                    continue
+                data = resp.json()
+                candidates = data.get("candidates", [])
+                if not candidates:
+                    logger.warning("Gemini model %s returned no candidates", model_name)
+                    continue
+                parts = candidates[0].get("content", {}).get("parts", [])
+                raw_text = " ".join(
+                    str(p.get("text", "")).strip() for p in parts if p.get("text")
+                ).strip()
+                clean_text = sanitize_text(raw_text)
+                if not clean_text:
+                    logger.warning("Gemini model %s returned empty text", model_name)
+                    continue
+
+                history.append({"role": "user", "parts": [{"text": user_text}]})
+                history.append({"role": "model", "parts": [{"text": clean_text}]})
+                if len(history) > MAX_HISTORY_MESSAGES:
+                    del history[:-MAX_HISTORY_MESSAGES]
+
+                logger.info("GEMINI RESPONSE (%s): %s", model_name, clean_text)
+                return clean_text
+            except httpx.TimeoutException:
+                logger.warning("Gemini request timed out for model %s", model_name)
+            except Exception as exc:
+                logger.warning(
+                    "Gemini request failed for model %s: %s",
+                    model_name,
+                    type(exc).__name__,
+                )
+        return None

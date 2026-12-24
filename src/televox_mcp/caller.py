@@ -307,14 +307,18 @@ class TelegramCaller:
         user_id: int,
         reply_text: str,
         call_ended: asyncio.Event,
-    ) -> bool:
-        """Synthesize reply via Kokoro off-loop and play into the active P2P call."""
+    ) -> tuple[bool, float, float]:
+        """Synthesize reply via Kokoro off-loop and play into the active P2P call.
+
+        Returns `(played_ok, kokoro_ms, playback_start_monotonic)`.
+        """
         if self._calls is None or call_ended.is_set():
-            return False
+            return False, 0.0, 0.0
 
         raw_wav: Path | None = None
         call_wav: Path | None = None
         try:
+            t_synth0 = time.monotonic()
             completed, synth_result = await self._await_or_call_ended(
                 asyncio.to_thread(
                     synthesize_call_audio_sync,
@@ -323,13 +327,14 @@ class TelegramCaller:
                 ),
                 call_ended,
             )
+            kokoro_ms = (time.monotonic() - t_synth0) * 1000.0
             if not completed or call_ended.is_set():
-                return False
+                return False, kokoro_ms, 0.0
             raw_wav, call_wav, duration = synth_result
 
             stream_finished = self._stream_over.get(user_id)
             if stream_finished is None:
-                return False
+                return False, kokoro_ms, 0.0
             stream_finished.clear()
 
             detector = self._detectors.get(user_id)
@@ -341,7 +346,12 @@ class TelegramCaller:
                 audio_flags=MediaStream.Flags.REQUIRED,
                 video_flags=MediaStream.Flags.IGNORE,
             )
-            logger.info("KOKORO REPLY PLAYING (duration=%.2fs)", duration)
+            playback_started_at = time.monotonic()
+            logger.info(
+                "KOKORO REPLY PLAYING (duration=%.2fs, synth=%.0fms)",
+                duration,
+                kokoro_ms,
+            )
             await self._calls.play(user_id, stream)
 
             stream_wait = asyncio.create_task(stream_finished.wait())
@@ -359,10 +369,10 @@ class TelegramCaller:
                 await asyncio.gather(stream_wait, end_wait, return_exceptions=True)
 
             if call_ended.is_set():
-                return False
+                return False, kokoro_ms, playback_started_at
             if not done:
                 logger.warning("Timed out waiting for Kokoro reply playback completion")
-                return False
+                return False, kokoro_ms, playback_started_at
 
             logger.info("KOKORO REPLY PLAYBACK COMPLETED")
             try:
@@ -370,13 +380,13 @@ class TelegramCaller:
                     call_ended.wait(),
                     timeout=_POST_PLAYBACK_ECHO_GUARD_S,
                 )
-                return False
+                return False, kokoro_ms, playback_started_at
             except asyncio.TimeoutError:
-                return True
+                return True, kokoro_ms, playback_started_at
         except Exception as exc:
             self._last_error = f"TTS/playback error: {type(exc).__name__}"
             logger.exception("Failed to synthesize or play Kokoro reply: %s", type(exc).__name__)
-            return False
+            return False, 0.0, 0.0
         finally:
             if raw_wav is not None:
                 raw_wav.unlink(missing_ok=True)
@@ -486,9 +496,12 @@ class TelegramCaller:
                 if call_ended is None or call_ended.is_set():
                     return
 
+                t_turn0 = time.monotonic()
+                t_whisper0 = t_turn0
                 text, avg_logprob, no_speech_prob = await asyncio.to_thread(
                     self._transcriber.transcribe_pcm_sync, segment
                 )
+                whisper_ms = (time.monotonic() - t_whisper0) * 1000.0
                 if not text:
                     logger.info("WHISPER TRANSCRIPT: (empty / no speech detected)")
                     continue
@@ -502,7 +515,7 @@ class TelegramCaller:
                     continue
 
                 self._last_transcript = text
-                logger.info("WHISPER TRANSCRIPT: %s", text)
+                logger.info("WHISPER TRANSCRIPT (%.0fms): %s", whisper_ms, text)
 
                 if call_ended.is_set() or not self._gemini.configured:
                     continue
@@ -511,6 +524,7 @@ class TelegramCaller:
                 self._state = "ai_responding"
                 try:
                     history = self._conversations.setdefault(user_id, [])
+                    t_gemini0 = time.monotonic()
                     completed, reply_text = await self._await_or_call_ended(
                         self._gemini.generate_reply(
                             text,
@@ -520,13 +534,28 @@ class TelegramCaller:
                         ),
                         call_ended,
                     )
+                    gemini_ms = (time.monotonic() - t_gemini0) * 1000.0
                     if not completed or call_ended.is_set() or not reply_text:
                         continue
 
                     self._last_ai_reply = reply_text
-                    played = await self._play_tts_reply(user_id, reply_text, call_ended)
+                    played, kokoro_ms, playback_started_at = await self._play_tts_reply(
+                        user_id, reply_text, call_ended
+                    )
                     if played:
+                        first_audio_ms = (playback_started_at - t_turn0) * 1000.0
+                        total_turn_ms = (time.monotonic() - t_turn0) * 1000.0
                         self._turn_counts[user_id] = self._turn_counts.get(user_id, 0) + 1
+                        logger.info(
+                            "TURN_TIMING turn=%d whisper_ms=%.0f gemini_ms=%.0f "
+                            "kokoro_ms=%.0f time_to_first_audio_ms=%.0f total_turn_ms=%.0f",
+                            self._turn_counts[user_id],
+                            whisper_ms,
+                            gemini_ms,
+                            kokoro_ms,
+                            first_audio_ms,
+                            total_turn_ms,
+                        )
                         logger.info(
                             "CONVERSATION TURN %d COMPLETED - resuming listening",
                             self._turn_counts[user_id],
@@ -611,6 +640,12 @@ class TelegramCaller:
                                 logger.info("INCOMING SPEECH DETECTED")
                             if segment is not None:
                                 self._enqueue_segment(update.chat_id, segment)
+                            elif detector.last_discard_reason:
+                                logger.info(
+                                    "Speech candidate discarded (%s)",
+                                    detector.last_discard_reason,
+                                )
+                                detector.last_discard_reason = ""
                 return
 
             logger.info(
@@ -713,107 +748,106 @@ class TelegramCaller:
         user_id = settings.target_user_id
 
         call_audio = await build_call_audio(audio, repeat, settings.repeat_pause)
-        duration = await probe_duration(call_audio)
-        logger.info("Prepared call audio: duration=%.2fs", duration)
-
-        stream_finished = asyncio.Event()
-        call_ended = asyncio.Event()
-        self._stream_over[user_id] = stream_finished
-        self._call_ended[user_id] = call_ended
-
-        stream = MediaStream(
-            call_audio,
-            audio_flags=MediaStream.Flags.REQUIRED,
-            video_flags=MediaStream.Flags.IGNORE,
-        )
-
-        logger.info("Placing outgoing call (timeout=%.0fs)", settings.answer_timeout)
         try:
-            await asyncio.wait_for(
-                calls.play(
+            duration = await probe_duration(call_audio)
+            logger.info("Prepared call audio: duration=%.2fs", duration)
+
+            stream_finished = asyncio.Event()
+            call_ended = asyncio.Event()
+            self._stream_over[user_id] = stream_finished
+            self._call_ended[user_id] = call_ended
+
+            stream = MediaStream(
+                call_audio,
+                audio_flags=MediaStream.Flags.REQUIRED,
+                video_flags=MediaStream.Flags.IGNORE,
+            )
+
+            logger.info("Placing outgoing call (timeout=%.0fs)", settings.answer_timeout)
+            try:
+                await asyncio.wait_for(
+                    calls.play(
+                        user_id,
+                        stream,
+                        config=CallConfig(timeout=int(settings.answer_timeout)),
+                    ),
+                    timeout=settings.answer_timeout + _SETUP_SLACK,
+                )
+            except TimedOutAnswer:
+                await self._hangup(user_id)
+                return CallResult(status="no_answer", detail="callee did not answer in time")
+            except asyncio.TimeoutError:
+                await self._hangup(user_id)
+                return CallResult(status="no_answer", detail="call setup timed out")
+            except CallBusy:
+                return CallResult(status="busy", detail="callee is on another call")
+            except CallDeclined:
+                return CallResult(status="declined", detail="callee declined the call")
+            except CallDiscarded:
+                return CallResult(status="declined", detail="call was discarded")
+
+            self._state = "playing_opening"
+            logger.info("Call setup complete; expected opening audio duration %.1fs", duration)
+
+            preload_task = asyncio.create_task(self._transcriber.ensure_loaded())
+            stream_wait = asyncio.create_task(stream_finished.wait())
+            call_wait = asyncio.create_task(call_ended.wait())
+
+            try:
+                done, _ = await asyncio.wait(
+                    {stream_wait, call_wait},
+                    timeout=duration + _PLAYBACK_SLACK,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done:
+                    logger.warning("Timed out waiting for opening audio stream completion")
+                    return CallResult(
+                        status="error",
+                        detail="timed out waiting for audio stream completion",
+                    )
+                if call_ended.is_set():
+                    return CallResult(
+                        status="answered",
+                        detail="call ended before opening audio completion",
+                    )
+
+                await asyncio.sleep(_POST_PLAYBACK_ECHO_GUARD_S)
+                if call_ended.is_set():
+                    return CallResult(
+                        status="answered",
+                        detail="call ended right after opening audio completion",
+                    )
+
+                logger.info(
+                    "Opening audio finished; enabling incoming audio capture "
+                    "and waiting until a participant ends the call."
+                )
+                await self._start_incoming_capture(
                     user_id,
-                    stream,
-                    config=CallConfig(timeout=int(settings.answer_timeout)),
-                ),
-                timeout=settings.answer_timeout + _SETUP_SLACK,
-            )
-        except TimedOutAnswer:
-            await self._hangup(user_id)
-            return CallResult(status="no_answer", detail="callee did not answer in time")
-        except asyncio.TimeoutError:
-            await self._hangup(user_id)
-            return CallResult(status="no_answer", detail="call setup timed out")
-        except CallBusy:
-            return CallResult(status="busy", detail="callee is on another call")
-        except CallDeclined:
-            return CallResult(status="declined", detail="callee declined the call")
-        except CallDiscarded:
-            return CallResult(status="declined", detail="call was discarded")
-        finally:
-            if not call_ended.is_set() and user_id not in self._stream_over:
-                call_audio.unlink(missing_ok=True)
-
-        self._state = "playing_opening"
-        logger.info("Call setup complete; expected opening audio duration %.1fs", duration)
-
-        preload_task = asyncio.create_task(self._transcriber.ensure_loaded())
-        stream_wait = asyncio.create_task(stream_finished.wait())
-        call_wait = asyncio.create_task(call_ended.wait())
-
-        try:
-            done, _ = await asyncio.wait(
-                {stream_wait, call_wait},
-                timeout=duration + _PLAYBACK_SLACK,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if not done:
-                logger.warning("Timed out waiting for opening audio stream completion")
-                return CallResult(
-                    status="error",
-                    detail="timed out waiting for audio stream completion",
+                    opening_text=opening_text,
+                    system_prompt=system_prompt,
                 )
-            if call_ended.is_set():
+                await call_ended.wait()
+                logger.info("Call ended by a participant")
                 return CallResult(
                     status="answered",
-                    detail="call ended before opening audio completion",
+                    detail="opening message played; call ended by a participant",
                 )
-
-            await asyncio.sleep(_POST_PLAYBACK_ECHO_GUARD_S)
-            if call_ended.is_set():
-                return CallResult(
-                    status="answered",
-                    detail="call ended right after opening audio completion",
+            finally:
+                for task in (stream_wait, call_wait, preload_task):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(
+                    stream_wait,
+                    call_wait,
+                    preload_task,
+                    return_exceptions=True,
                 )
-
-            logger.info(
-                "Opening audio finished; enabling incoming audio capture "
-                "and waiting until a participant ends the call."
-            )
-            await self._start_incoming_capture(
-                user_id,
-                opening_text=opening_text,
-                system_prompt=system_prompt,
-            )
-            await call_ended.wait()
-            logger.info("Call ended by a participant")
-            return CallResult(
-                status="answered",
-                detail="opening message played; call ended by a participant",
-            )
+                self._state = "ending"
+                await self._stop_incoming_capture(user_id)
+                logger.info("Cleaning up call")
+                await self._hangup(user_id)
         finally:
-            for task in (stream_wait, call_wait, preload_task):
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(
-                stream_wait,
-                call_wait,
-                preload_task,
-                return_exceptions=True,
-            )
-            self._state = "ending"
-            await self._stop_incoming_capture(user_id)
-            logger.info("Cleaning up call")
-            await self._hangup(user_id)
             call_audio.unlink(missing_ok=True)
 
     async def _hangup(self, user_id: int) -> None:
@@ -825,16 +859,33 @@ class TelegramCaller:
             logger.debug("leave_call: not in a call", exc_info=True)
 
     async def aclose(self) -> None:
-        """Cancel background tasks/workers, clear call state, and disconnect."""
+        """Hang up any active calls, stop workers, close HTTP pool, and disconnect."""
         if self._bg_call_task is not None and not self._bg_call_task.done():
             for ev in self._call_ended.values():
                 ev.set()
-            self._bg_call_task.cancel()
-            await asyncio.gather(self._bg_call_task, return_exceptions=True)
+            try:
+                await asyncio.wait_for(self._bg_call_task, timeout=10.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                self._bg_call_task.cancel()
+                await asyncio.gather(self._bg_call_task, return_exceptions=True)
         self._bg_call_task = None
 
         for user_id in list(self._worker_tasks.keys()):
             await self._stop_incoming_capture(user_id)
+
+        # Ensure any still-registered native PyTgCalls/ntgcalls calls are stopped before disconnect.
+        if self._calls is not None:
+            active_ids: set[int] = set()
+            if self._active_user_id is not None:
+                active_ids.add(self._active_user_id)
+            try:
+                binding = getattr(self._calls, "_binding", None)
+                if binding is not None and hasattr(binding, "calls"):
+                    active_ids.update(int(cid) for cid in await binding.calls())
+            except Exception:
+                logger.debug("Could not enumerate active ntgcalls bindings", exc_info=True)
+            for uid in active_ids:
+                await self._hangup(uid)
 
         self._conversations.clear()
         self._opening_texts.clear()
@@ -844,6 +895,11 @@ class TelegramCaller:
         self._state = "idle"
         self._active_user_id = None
         self._call_started_at = None
+
+        try:
+            await self._gemini.aclose()
+        except Exception:
+            logger.debug("Error closing Gemini HTTP client", exc_info=True)
 
         if self._client is not None:
             try:

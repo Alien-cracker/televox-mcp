@@ -16,5 +16,12 @@ All notable changes to **TeleVox MCP** are documented in this file.
 - Async `httpx` Google Gemini REST client using `x-goog-api-key` header, automatic model failover, and isolated per-call conversation history cleared on call end.
 - Local Kokoro-82M TTS provider (`repo_id="hexgrad/Kokoro-82M"`, `stdout` redirected to `stderr` for clean MCP stdio JSON-RPC).
 - Turn gating and post-playback echo guard (`0.35s`) preventing self-transcription and overlapping replies.
-- Unit test suite (config, audio, providers, caller lifecycle, MCP tool schemas & stdio cleanliness) plus opt-in live integration test.
-- Documentation (`README.md`, `docs/ARCHITECTURE.md`, `docs/TROUBLESHOOTING.md`, `CONTRIBUTING.md`) and MCP client config examples.
+- Unit test suite (config, audio, providers, caller lifecycle, MCP tool schemas & stdio cleanliness) plus opt-in stdio JSON-RPC live integration test.
+- Documentation (`README.md`, `docs/ARCHITECTURE.md`, `docs/TROUBLESHOOTING.md`, `docs/LICENSES.md`, `docs/RELEASE_NOTES_v0.1.0.md`, `CONTRIBUTING.md`) and MCP client config examples.
+- Reusable keep-alive `httpx.AsyncClient` in `GeminiClient` with explicit `aclose()`.
+- Structured per-turn `TURN_TIMING` latency logging (`whisper_ms`, `gemini_ms`, `kokoro_ms`, `time_to_first_audio_ms`, `total_turn_ms`).
+- Diagnostic logging for short/quiet speech candidates discarded by `SpeechTurnDetector` (`last_discard_reason`).
+
+### Fixed
+- Cleaned up temporary `call_audio` WAV files on early call setup failures (`TimedOutAnswer`, `TimeoutError`, `CallBusy`, `CallDeclined`, `CallDiscarded`).
+- Ensured `TelegramCaller.aclose()` awaits/cancels background call tasks, stops active `ntgcalls` bindings before disconnecting Telethon, and closes the Gemini HTTP client.

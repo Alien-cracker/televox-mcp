@@ -84,6 +84,15 @@ class TestGeminiProvider(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(reply)
             self.assertEqual(history, [])
 
+    async def test_managed_client_reused_and_closed(self) -> None:
+        g = GeminiClient(api_key="k", models=("m1",))
+        c1 = g._get_client()
+        c2 = g._get_client()
+        self.assertIs(c1, c2)
+        await g.aclose()
+        self.assertTrue(c1.is_closed)
+        self.assertIsNone(g._managed_client)
+
 
 class TestWhisperProvider(unittest.TestCase):
     def test_confidence_filter(self) -> None:

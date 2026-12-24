@@ -10,12 +10,12 @@ TeleVox MCP wraps Telegram P2P voice calling (`Telethon` + `py-tgcalls==2.3.3` /
 | --- | --- |
 | `televox_mcp.config` | Loads `.env.telegram` / `.env` (`override=False`), validates Telegram + numeric/VAD settings, exposes immutable `Settings`. |
 | `televox_mcp.audio.capture` | Verified incoming P2P PCM constants (`48 kHz`, mono, `s16le`, `10 ms` / `960 B`) and FFmpeg conversion to `16 kHz` mono PCM WAV. |
-| `televox_mcp.audio.detector` | `SpeechTurnDetector`: RMS-based utterance segmentation (`audioop.rms` with stdlib `struct` fallback for Python 3.13+), pre-roll ring buffer, silence end-of-turn detection, min/max duration bounds, and hang-up `flush()`. |
+| `televox_mcp.audio.detector` | `SpeechTurnDetector`: RMS-based utterance segmentation (`audioop.rms` with stdlib `struct` fallback for Python 3.13+), pre-roll ring buffer, silence end-of-turn detection, min/max duration bounds, `last_discard_reason` diagnostics, and hang-up `flush()`. |
 | `televox_mcp.audio.playback` | FFmpeg/ffprobe helpers for converting Kokoro `24 kHz` WAV to Telegram `48 kHz` mono `s16le` WAV (`build_call_audio`, `probe_duration`, `ffmpeg_available`). |
 | `televox_mcp.providers.kokoro` | Singleton `KPipeline(lang_code="a", repo_id="hexgrad/Kokoro-82M")` with `stdout` redirected to `stderr`, `sanitize_text()`, and `synthesize_call_audio_sync()` for off-loop execution. |
 | `televox_mcp.providers.whisper` | Singleton `WhisperModel(device="cpu", compute_type="int8")`, executor-friendly `ensure_loaded()` / `transcribe_pcm_sync()`, and confidence gating (`no_speech_prob <= 0.85`, `avg_logprob >= -1.5`). |
-| `televox_mcp.providers.gemini` | Async `httpx` REST client sending `x-goog-api-key` header, failover across `gemini_models`, history capping (`20` messages), and safe error logging (status codes / exception class names only). |
-| `televox_mcp.caller` | `TelegramCaller`: manages Telethon/PyTgCalls connection, call lifecycle, `StreamEnded` vs `ChatUpdate.Status.LEFT_CALL`, background worker queue, echo/turn gating, live status snapshot, and cleanup. |
+| `televox_mcp.providers.gemini` | Reusable keep-alive async `httpx.AsyncClient` REST client sending `x-goog-api-key` header, failover across `gemini_models`, history capping (`20` messages), explicit `aclose()`, and safe error logging (status codes / exception class names only). |
+| `televox_mcp.caller` | `TelegramCaller`: manages Telethon/PyTgCalls connection, call lifecycle, `StreamEnded` vs `ChatUpdate.Status.LEFT_CALL`, background worker queue, echo/turn gating, `TURN_TIMING` telemetry, live status snapshot, and full cleanup (`aclose()` stops active bindings before disconnecting). |
 | `televox_mcp.tools.calls` | Registers `make_call`, `start_voice_conversation`, `end_call`, and `get_call_status`. |
 | `televox_mcp.tools.messages` | Registers `send_message`. |
 | `televox_mcp.server` | Creates `MCPServer("televox-mcp")`, runs startup checks (warnings to `stderr` only), registers tools, and handles clean shutdown via lifespan. |
